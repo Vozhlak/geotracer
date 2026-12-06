@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -25,6 +28,19 @@ type Hop struct {
 type TraceResult struct {
 	Target string // целевой IP-адрес
 	Hops   []Hop  // срез всех прыжков
+}
+
+type Location struct {
+	IP          string  `json:"ip"`
+	Country     string  `json:"country"`
+	CountryCode string  `json:"country_code"`
+	Region      string  `json:"region"`
+	City        string  `json:"city"`
+	Latitude    float64 `json:"latitude"`
+	Longitude   float64 `json:"longitude"`
+	ISP         string  `json:"isp"`
+	Org         string  `json:"org"`
+	AS          string  `json:"as"`
 }
 
 const (
@@ -66,6 +82,26 @@ func main() {
 	}
 
 	fmt.Printf("Трассировка завершена: найдено %d прыжков\n", len(result.Hops))
+
+	fmt.Printf("\nTesting GeoIP for %s:\n", targetIp)
+
+	if isPrivateIP(targetIp) {
+		fmt.Println("  Country: Private")
+		fmt.Println("  City: Local Network")
+	} else {
+		time.Sleep(100 * time.Millisecond)
+
+		location, err := lookupGeoIP(targetIp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Ошибка геолокации: %s\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Printf("  Country: %s\n", location.Country)
+		fmt.Printf("  City: %s\n", location.City)
+		fmt.Printf("  ISP: %s\n", location.ISP)
+		fmt.Printf("  Coordinates: %v, %v\n", location.Latitude, location.Longitude)
+	}
 }
 
 func resolveHost(host string) (string, error) {
@@ -202,4 +238,67 @@ func printHop(hop Hop) {
 	}
 
 	fmt.Printf("%3d  %-15s %v\n", hop.TTL, hop.IP, hop.RTT)
+}
+
+func lookupGeoIP(ip string) (*Location, error) {
+	url := fmt.Sprintf("http://ip-api.com/json/%s", ip)
+
+	resp, err := http.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("geo ip service returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read geo ip response: %w", err)
+	}
+
+	var apiResponse struct {
+		Status      string  `json:"status"`
+		Query       string  `json:"query"`
+		Country     string  `json:"country"`
+		CountryCode string  `json:"countryCode"`
+		Region      string  `json:"region"`
+		City        string  `json:"city"`
+		Lat         float64 `json:"lat"`
+		Lon         float64 `json:"lon"`
+		ISP         string  `json:"isp"`
+		Org         string  `json:"org"`
+		AS          string  `json:"as"`
+	}
+
+	if err = json.Unmarshal(body, &apiResponse); err != nil {
+		return nil, fmt.Errorf("decode geo ip response: %w", err)
+	}
+
+	if apiResponse.Status != "success" {
+		return nil, fmt.Errorf("geo ip service error: %s", apiResponse.Status)
+	}
+
+	return &Location{
+		IP:          apiResponse.Query,
+		Country:     apiResponse.Country,
+		CountryCode: apiResponse.CountryCode,
+		Region:      apiResponse.Region,
+		City:        apiResponse.City,
+		Latitude:    apiResponse.Lat,
+		Longitude:   apiResponse.Lon,
+		ISP:         apiResponse.ISP,
+		Org:         apiResponse.Org,
+		AS:          apiResponse.AS,
+	}, nil
+}
+
+func isPrivateIP(ip string) bool {
+	parsedIP := net.ParseIP(ip)
+	if parsedIP == nil {
+		return false
+	}
+
+	return parsedIP.IsPrivate()
 }
