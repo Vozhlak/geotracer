@@ -17,11 +17,12 @@ import (
 
 // Hop один узел на маршруте
 type Hop struct {
-	TTL     int           // номер прыжка
-	IP      string        // IP-адрес маршрутизатора
-	Host    string        // имя хоста (reverse DNS)
-	RTT     time.Duration // время отклика
-	Timeout bool          // флаг таймаута
+	TTL      int           // номер прыжка
+	IP       string        // IP-адрес маршрутизатора
+	Host     string        // имя хоста (reverse DNS)
+	RTT      time.Duration // время отклика
+	Timeout  bool          // флаг таймаута
+	Location *Location     //
 }
 
 // TraceResult результат всей трассировки
@@ -77,31 +78,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err = enrichWithGeoIP(result); err != nil {
+		fmt.Fprintf(os.Stderr, "Предупреждение: не удалось полностью обогатить маршрут геолокацией: %s\n", err)
+	}
+
 	for _, hop := range result.Hops {
 		printHop(hop)
 	}
 
-	fmt.Printf("Трассировка завершена: найдено %d прыжков\n", len(result.Hops))
+	printTraceSummary(result)
 
-	fmt.Printf("\nTesting GeoIP for %s:\n", targetIp)
-
-	if isPrivateIP(targetIp) {
-		fmt.Println("  Country: Private")
-		fmt.Println("  City: Local Network")
-	} else {
-		time.Sleep(100 * time.Millisecond)
-
-		location, err := lookupGeoIP(targetIp)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Ошибка геолокации: %s\n", err)
-			os.Exit(1)
-		}
-
-		fmt.Printf("  Country: %s\n", location.Country)
-		fmt.Printf("  City: %s\n", location.City)
-		fmt.Printf("  ISP: %s\n", location.ISP)
-		fmt.Printf("  Coordinates: %v, %v\n", location.Latitude, location.Longitude)
-	}
 }
 
 func resolveHost(host string) (string, error) {
@@ -228,16 +214,51 @@ func reverseLookup(ip string) string {
 
 func printHop(hop Hop) {
 	if hop.Timeout {
-		fmt.Printf("%3d  * * * (timeout)\n", hop.TTL)
+		fmt.Printf("Хоп %d  * * * (timeout)\n", hop.TTL)
 		return
+	}
+
+	location := "unknown"
+
+	if hop.Location != nil {
+		if hop.Location.City != "" && hop.Location.Country != "" {
+			location = fmt.Sprintf("%s, %s", hop.Location.City, hop.Location.Country)
+		} else if hop.Location.City != "" {
+			location = hop.Location.City
+		} else if hop.Location.Country != "" {
+			location = hop.Location.Country
+		}
 	}
 
 	if hop.Host != "" {
-		fmt.Printf("%3d  %-15s (%s) %v\n", hop.TTL, hop.IP, hop.Host, hop.RTT)
+		fmt.Printf("Хоп %d  %-15s (%s) %v → %s\n", hop.TTL, hop.IP, hop.Host, hop.RTT, location)
 		return
 	}
 
-	fmt.Printf("%3d  %-15s %v\n", hop.TTL, hop.IP, hop.RTT)
+	fmt.Printf("Хоп %d  %-15s %v → %s\n", hop.TTL, hop.IP, hop.RTT, location)
+}
+
+func printTraceSummary(result *TraceResult) {
+	geoCount := 0
+	timeoutCount := 0
+
+	for _, hop := range result.Hops {
+		if hop.Timeout == true {
+			timeoutCount++
+			continue
+		}
+
+		if hop.Location != nil {
+			geoCount++
+			continue
+		}
+	}
+
+	fmt.Println("====================================")
+	fmt.Printf("Всего хопов: %d\n", len(result.Hops))
+	fmt.Printf("С геолокацией: %d\n", geoCount)
+	fmt.Printf("Таймаутов: %d\n", timeoutCount)
+	fmt.Println("====================================")
 }
 
 func lookupGeoIP(ip string) (*Location, error) {
@@ -301,4 +322,41 @@ func isPrivateIP(ip string) bool {
 	}
 
 	return parsedIP.IsPrivate()
+}
+
+func enrichWithGeoIP(result *TraceResult) error {
+	for i := range result.Hops {
+		hop := &result.Hops[i]
+
+		if hop.Timeout == true {
+			continue
+		}
+
+		parsedIP := net.ParseIP(hop.IP)
+		if parsedIP == nil {
+			continue
+		}
+
+		if isPrivateIP(hop.IP) {
+			hop.Location = &Location{
+				IP:      hop.IP,
+				Country: "Private",
+				City:    "Local Network",
+			}
+
+			continue
+		}
+
+		time.Sleep(100 * time.Millisecond)
+
+		location, err := lookupGeoIP(hop.IP)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Предупреждение: геолокация для %s не получена: %s\n", hop.IP, err)
+			continue
+		}
+
+		hop.Location = location
+	}
+
+	return nil
 }
