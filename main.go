@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"net"
 	"net/http"
@@ -44,11 +45,51 @@ type Location struct {
 	AS          string  `json:"as"`
 }
 
+type RoutePoint struct {
+	Hop       int
+	IP        string
+	Host      string
+	Location  *Location
+	RTT       time.Duration
+	IsTimeout bool
+}
+
+type MapData struct {
+	Target      string
+	GeneratedAt string
+	Points      []RoutePoint
+}
+
 const (
 	maxHops    = 30
 	timeout    = 3 * time.Second
 	packetSize = 52
 )
+
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// htmlTemplate — упрощённый HTML-шаблон.
+// Ветвление по IsTimeout и Location защищает от обращения к полям nil-указателя.
+const htmlTemplate = `<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Route to {{.Target}}</title>
+</head>
+<body>
+<h1>Route to {{.Target}}</h1>
+<p>Generated at: {{.GeneratedAt}}</p>
+{{range .Points}}
+  {{if .IsTimeout}}
+  <p>Hop {{.Hop}}: * * * (timeout)</p>
+  {{else if .Location}}
+  <p>Hop {{.Hop}}: {{.IP}} — {{.Location.City}}, {{.Location.Country}}</p>
+  {{else}}
+  <p>Hop {{.Hop}}: {{.IP}} — unknown</p>
+  {{end}}
+{{end}}
+</body>
+</html>`
 
 func main() {
 	args := os.Args
@@ -87,6 +128,16 @@ func main() {
 	}
 
 	printTraceSummary(result)
+
+	mapData := prepareMapData(result, target)
+	outputPath := outputFileName(target)
+
+	if err = generateHTML(mapData, outputPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Ошибка генерации HTML: %s\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("HTML отчёт сохранён: %s\n", outputPath)
 
 }
 
@@ -264,7 +315,7 @@ func printTraceSummary(result *TraceResult) {
 func lookupGeoIP(ip string) (*Location, error) {
 	url := fmt.Sprintf("http://ip-api.com/json/%s", ip)
 
-	resp, err := http.Get(url)
+	resp, err := httpClient.Get(url)
 	if err != nil {
 		return nil, err
 	}
@@ -359,4 +410,57 @@ func enrichWithGeoIP(result *TraceResult) error {
 	}
 
 	return nil
+}
+
+func prepareMapData(result *TraceResult, targetHost string) *MapData {
+	points := make([]RoutePoint, 0, len(result.Hops))
+
+	for _, hop := range result.Hops {
+		points = append(points, RoutePoint{
+			Hop:       hop.TTL,
+			IP:        hop.IP,
+			Host:      hop.Host,
+			Location:  hop.Location,
+			RTT:       hop.RTT,
+			IsTimeout: hop.Timeout,
+		})
+	}
+
+	return &MapData{
+		Target:      targetHost,
+		GeneratedAt: time.Now().Format("2006-01-02 15:04:05"),
+		Points:      points,
+	}
+}
+
+func generateHTML(mapData *MapData, outputPath string) error {
+	tmpl, err := template.New("map").Parse(htmlTemplate)
+	if err != nil {
+		return fmt.Errorf("parse html template: %w", err)
+	}
+
+	file, err := os.Create(outputPath)
+	if err != nil {
+		return fmt.Errorf("create output file: %w", err)
+	}
+	defer file.Close()
+
+	if err = tmpl.Execute(file, mapData); err != nil {
+		return fmt.Errorf("execute html template: %w", err)
+	}
+
+	return nil
+}
+
+func outputFileName(target string) string {
+	safe := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			return r
+		}
+		return '_'
+	}, target)
+
+	return fmt.Sprintf("trace_%s.html", safe)
 }
