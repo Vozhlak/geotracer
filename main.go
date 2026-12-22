@@ -74,20 +74,121 @@ const htmlTemplate = `<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Route to {{.Target}}</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; display: flex; height: 100vh; font-family: system-ui, sans-serif; }
+  #sidebar { width: 340px; overflow-y: auto; padding: 16px; background: #f5f6f8; border-right: 1px solid #d9dce1; }
+  #sidebar h1 { font-size: 18px; margin: 0 0 4px; }
+  .meta { color: #6b7280; font-size: 12px; margin: 0 0 12px; }
+  .hop { background: #fff; border-left: 4px solid #2563eb; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  .hop.timeout { border-left-color: #9ca3af; color: #6b7280; }
+  .hop .num { font-weight: 700; margin-right: 6px; }
+  .hop .sub { color: #6b7280; font-size: 12px; margin-top: 2px; }
+  #map { flex: 1; }
+</style>
 </head>
 <body>
-<h1>Route to {{.Target}}</h1>
-<p>Generated at: {{.GeneratedAt}}</p>
-{{range .Points}}
-  {{if .IsTimeout}}
-  <p>Hop {{.Hop}}: * * * (timeout)</p>
-  {{else if .Location}}
-  <p>Hop {{.Hop}}: {{.IP}} — {{.Location.City}}, {{.Location.Country}}</p>
-  {{else}}
-  <p>Hop {{.Hop}}: {{.IP}} — unknown</p>
+<aside id="sidebar">
+  <h1>Route to {{.Target}}</h1>
+  <p class="meta">Generated at: {{.GeneratedAt}}</p>
+  {{range .Points}}
+    {{if .IsTimeout}}
+    <div class="hop timeout"><span class="num">#{{.Hop}}</span>* * * (timeout)</div>
+    {{else}}
+    <div class="hop">
+      <span class="num">#{{.Hop}}</span>{{.IP}}{{if .Host}} ({{.Host}}){{end}}
+      <div class="sub">{{if .Location}}{{.Location.City}}, {{.Location.Country}}{{else}}unknown{{end}} · {{.RTT}}</div>
+    </div>
+    {{end}}
   {{end}}
-{{end}}
+</aside>
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const points = [
+  {{range .Points}}{{if and (not .IsTimeout) .Location (or .Location.Latitude .Location.Longitude)}}
+    { hop: {{.Hop}}, ip: {{.IP}}, host: {{.Host}}, city: {{.Location.City}}, country: {{.Location.Country}}, isp: {{.Location.ISP}}, rtt: {{.RTT.String}}, lat: {{.Location.Latitude}}, lng: {{.Location.Longitude}} },
+  {{end}}{{end}}
+  ];
+
+  const map = L.map('map');
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors'
+  }).addTo(map);
+
+  function popupFor(p, label) {
+	  const box = document.createElement('div');
+	  const lines = [
+		label,
+		'Hop ' + p.hop + ': ' + p.ip,
+		p.host,
+		p.city + ', ' + p.country,
+		p.isp,
+		'RTT: ' + p.rtt
+	  ];
+	  lines.forEach(function (text, i) {
+		if (!text) return;
+		const el = document.createElement(i === 0 ? 'b' : 'div');
+		el.textContent = text;
+		box.appendChild(el);
+	  });
+	  return box;
+	}
+
+  if (points.length === 0) {
+    map.setView([20, 0], 2);
+  } else {
+    const latlngs = points.map(function (p) { return [p.lat, p.lng]; });
+
+    const lastIndex = points.length - 1;
+
+	points.forEach(function (p, i) {
+	  let color = '#2563eb';
+	  let radius = 7;
+	  let label = 'Промежуточный узел';
+	
+	  if (i === 0) {
+		color = '#16a34a';
+		radius = 10;
+		label = 'Начало маршрута';
+	  } else if (i === lastIndex) {
+		color = '#dc2626';
+		radius = 10;
+		label = 'Конец маршрута';
+	  }
+	
+	  const marker = L.circleMarker([p.lat, p.lng], {
+		radius: radius,
+		color: '#ffffff',
+		weight: 2,
+		fillColor: color,
+		fillOpacity: 1
+	  }).addTo(map);
+	
+	  marker.bindPopup(popupFor(p, label));
+	  marker.bindTooltip('#' + p.hop, { permanent: false });
+	});
+
+	const legend = L.control({ position: 'bottomright' });
+	legend.onAdd = function () {
+	  const div = L.DomUtil.create('div', 'legend');
+	  div.innerHTML =
+		'<div><span class="dot" style="background:#16a34a"></span>Начало</div>' +
+		'<div><span class="dot" style="background:#2563eb"></span>Промежуточные</div>' +
+		'<div><span class="dot" style="background:#dc2626"></span>Конец</div>';
+	  return div;
+	};
+	legend.addTo(map);
+
+    L.polyline(latlngs, { color: '#e63946', weight: 3 }).addTo(map);
+    map.fitBounds(latlngs, { padding: [40, 40], maxZoom: 8 });
+  }
+</script>
 </body>
 </html>`
 
