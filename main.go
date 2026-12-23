@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -600,14 +602,41 @@ func main() {
 	logVerbose("IP-адрес: %s", targetIP)
 	logInfo("Начинаем трассировку...")
 
-	result, err := traceRoute(targetIP)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	signChan := make(chan os.Signal, 1)
+	signal.Notify(signChan, os.Interrupt)
+	defer signal.Stop(signChan)
+
+	go func() {
+		select {
+		case <-signChan:
+			color.Yellow("\nПолучен сигнал прерывания, останавливаемся...")
+			signal.Stop(signChan)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	interrupted := false
+
+	result, err := traceRoute(ctx, targetIP)
 	if err != nil {
-		logError("Ошибка трассировки: %s", err)
-		os.Exit(1)
+		if !errors.Is(err, context.Canceled) {
+			logError("Ошибка трассировки: %s", err)
+			os.Exit(1)
+		}
+
+		interrupted = true
 	}
 
-	if err = enrichWithGeoIP(result); err != nil {
-		logWarn("Предупреждение: не удалось полностью обогатить маршрут геолокацией: %s", err)
+	if err = enrichWithGeoIP(ctx, result); err != nil {
+		if errors.Is(err, context.Canceled) {
+			interrupted = true
+		} else {
+			logWarn("Предупреждение: не удалось полностью обогатить маршрут геолокацией: %s", err)
+		}
 	}
 
 	// Построчный вывод хопов и сводка — только в подробном режиме.
@@ -619,7 +648,12 @@ func main() {
 		printTraceSummary(result)
 	}
 
-	logSuccess("Трассировка завершена: найдено %d прыжков", len(result.Hops))
+	n := len(result.Hops)
+	if interrupted {
+		color.Yellow("Трассировка прервана: собрано %d %s", n, hopsWord(n))
+	} else {
+		logSuccess("Трассировка завершена: найдено %d прыжков", len(result.Hops))
+	}
 
 	mapData := prepareMapData(result, target)
 
@@ -628,7 +662,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	logSuccess("HTML отчёт сохранён: %s", outputPath)
+	if interrupted {
+		logSuccess("HTML отчёт сохранён (частичный): %s", outputPath)
+	} else {
+		logSuccess("HTML отчёт сохранён: %s", outputPath)
+	}
 }
 
 // resolveHost возвращает первый IPv4-адрес для имени хоста или IP.
@@ -647,12 +685,15 @@ func resolveHost(host string) (string, error) {
 	return "", fmt.Errorf("no IPv4 address found")
 }
 
-func traceRoute(targetIP string) (*TraceResult, error) {
+func traceRoute(ctx context.Context, targetIP string) (*TraceResult, error) {
 	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
+
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 
 	packetConn := conn.IPv4PacketConn()
 
@@ -664,6 +705,12 @@ func traceRoute(targetIP string) (*TraceResult, error) {
 	buf := make([]byte, 15000)
 
 	for ttl := 1; ttl <= maxHops; ttl++ {
+		select {
+		case <-ctx.Done():
+			return traceResult, ctx.Err()
+		default:
+		}
+
 		if err := packetConn.SetTTL(ttl); err != nil {
 			return nil, err
 		}
@@ -691,6 +738,10 @@ func traceRoute(targetIP string) (*TraceResult, error) {
 			&net.IPAddr{IP: net.ParseIP(targetIP)},
 		)
 		if err != nil {
+			if ctx.Err() != nil {
+				return traceResult, ctx.Err()
+			}
+
 			return nil, err
 		}
 
@@ -700,6 +751,10 @@ func traceRoute(targetIP string) (*TraceResult, error) {
 
 		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
+			if ctx.Err() != nil {
+				return traceResult, ctx.Err()
+			}
+
 			if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 				traceResult.Hops = append(traceResult.Hops, Hop{
 					TTL:     ttl,
@@ -743,6 +798,20 @@ func traceRoute(targetIP string) (*TraceResult, error) {
 	}
 
 	return traceResult, nil
+}
+
+// hopsWord возвращает правильную форму слова "хоп" для числа n.
+func hopsWord(n int) string {
+	if n%100 >= 11 && n%100 <= 14 {
+		return "хопов"
+	}
+	switch n % 10 {
+	case 1:
+		return "хоп"
+	case 2, 3, 4:
+		return "хопа"
+	}
+	return "хопов"
 }
 
 // reverseLookup возвращает имя хоста по IP (reverse DNS) или пустую строку.
@@ -806,10 +875,15 @@ func printTraceSummary(result *TraceResult) {
 }
 
 // lookupGeoIP запрашивает геолокацию IP у ip-api.com и маппит ответ в Location.
-func lookupGeoIP(ip string) (*Location, error) {
+func lookupGeoIP(ctx context.Context, ip string) (*Location, error) {
 	url := fmt.Sprintf("http://ip-api.com/json/%s", ip)
 
-	resp, err := httpClient.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -870,10 +944,29 @@ func isPrivateIP(ip string) bool {
 	return parsedIP.IsPrivate()
 }
 
+// sleepCtx — пауза, которую можно прервать отменой контекста.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // enrichWithGeoIP добавляет геолокацию к каждому хопу.
 // Ошибки отдельных запросов не прерывают процесс: Location остаётся nil.
-func enrichWithGeoIP(result *TraceResult) error {
+func enrichWithGeoIP(ctx context.Context, result *TraceResult) error {
 	for i := range result.Hops {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		hop := &result.Hops[i]
 
 		if hop.Timeout {
@@ -894,10 +987,16 @@ func enrichWithGeoIP(result *TraceResult) error {
 			continue
 		}
 
-		time.Sleep(100 * time.Millisecond)
+		if err := sleepCtx(ctx, 100*time.Millisecond); err != nil {
+			return err
+		}
 
-		location, err := lookupGeoIP(hop.IP)
+		location, err := lookupGeoIP(ctx, hop.IP)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
 			logWarn("Предупреждение: геолокация для %s не получена: %s", hop.IP, err)
 			continue
 		}
